@@ -7,7 +7,6 @@ from tools.path_utils import is_path_safe
 
 
 def ls(path="."):
-
     """List directory entries in sorted order.
 
     >>> import tempfile, os

@@ -5,7 +5,6 @@ from tools.path_utils import is_path_safe
 
 
 def cat(path):
-
     """Return file contents or a readable error.
 
     >>> import tempfile, os

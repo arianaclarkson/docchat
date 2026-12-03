@@ -8,7 +8,6 @@ from tools.path_utils import is_path_safe
 
 
 def grep(regex, path):
-
     r"""Find lines matching a regular expression.
 
     >>> import tempfile, os
