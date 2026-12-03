@@ -4,3 +4,4 @@ pytest
 coverage
 build
 setuptools
+gitpython

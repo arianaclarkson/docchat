@@ -1,14 +1,14 @@
-
 """Run a command-line chatbot that can inspect local files.
 
 The chatbot supports manual commands and automatic model tool calls.
 """
-
 import argparse
 import json
 import os
 import shlex
+from pathlib import Path
 
+import git
 from dotenv import load_dotenv
 from groq import Groq
 
@@ -16,6 +16,10 @@ from tools.calculate import calculate
 from tools.cat import cat
 from tools.grep import grep
 from tools.ls import ls
+from tools.doctests import doctests
+from tools.write_file import write_file
+from tools.write_files import write_files
+from tools.rm import rm
 
 
 FUNCTIONS = {
@@ -23,6 +27,10 @@ FUNCTIONS = {
     "ls": ls,
     "cat": cat,
     "grep": grep,
+    "doctests": doctests,
+    "write_file": write_file,
+    "write_files": write_files,
+    "rm": rm,
 }
 
 
@@ -83,6 +91,82 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "doctests",
+            "description": "Run verbose doctests and return the report.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },    
+{
+    "type": "function",
+    "function": {
+        "name": "write_file",
+        "description": (
+            "Write or patch one file, commit the change, "
+            "and run doctests for Python files. "
+            "Provide either contents or a unified diff."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "contents": {"type": "string"},
+                "diff": {"type": "string"},
+                "commit_message": {"type": "string"}
+            },
+            "required": ["path", "commit_message"]
+        }
+    }
+},
+        
+{
+    "type": "function",
+    "function": {
+        "name": "write_files",
+        "description": (
+            "Write or patch multiple files in one commit. "
+            "Each entry must provide either contents or "
+            "a unified diff. Run doctests for Python files."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "contents": {"type": "string"},
+                            "diff": {"type": "string"}
+                        },
+                        "required": ["path"]
+                    }
+                },
+                "commit_message": {"type": "string"}
+            },
+            "required": ["files", "commit_message"]
+        }
+    }
+},
+    {
+        "type": "function",
+        "function": {
+            "name": "rm",
+            "description": "Delete matching files and commit the deletions.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
 ]
 
 
@@ -112,7 +196,7 @@ def execute_tool(name, arguments):
 
     try:
         return str(FUNCTIONS[name](**arguments))
-    except (TypeError, ValueError, OSError) as error:
+    except (TypeError, ValueError, OSError, git.GitError) as error:
         return f"Tool error: {error}"
 
 
@@ -156,12 +240,18 @@ class Chat:
     'Unknown command'
     """
 
-    def __init__(self, system="You are a helpful assistant."):
+    def __init__(self, system="You are a helpful assistant and coding agent."):
         """Initialize the conversation with a system message."""
         self.messages = [
             {"role": "system", "content": system}
         ]
         self.debug = False
+
+        if Path("AGENTS.md").is_file():
+            self.messages.append({
+                "role": "system",
+                "content": "Repository instructions:\n" + cat("AGENTS.md"),
+            })
 
     def send_message(self, message, temperature=0.8):
         """Send a message and run tools requested by the model.
@@ -203,9 +293,21 @@ class Chat:
                 tool_calls = []
 
             if tool_calls:
-                self.messages.append(
-                    reply.model_dump(exclude_none=True)
-                )
+                self.messages.append({
+                    "role": "assistant",
+                    "content": reply.content or "",
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.function.name,
+                                "arguments": call.function.arguments,
+                            },
+                        }
+                        for call in tool_calls
+                    ],
+                })
 
                 for call in tool_calls:
                     name = call.function.name
@@ -297,6 +399,27 @@ class Chat:
                 "path": args[1],
             }
 
+        elif command in ("doctests", "rm"):
+            if len(args) != 1:
+                return f"Tool error: {command} requires one path"
+            arguments = {"path": args[0]}
+
+        elif command == "write_file":
+            if len(args) != 3:
+                return "Tool error: write_file requires path, contents and commit_message"
+            arguments = dict(zip(("path", "contents", "commit_message"), args))
+
+        elif command == "write_files":
+            if len(args) != 2:
+                return "Tool error: write_files requires a JSON list and commit_message"
+            try:
+                files = json.loads(args[0])
+            except ValueError:
+                return "Tool error: invalid JSON"
+            if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+                return "Tool error: expected a list of file objects"
+            arguments = {"files": files, "commit_message": args[1]}
+
         result = execute_tool(command, arguments)
 
         if self.debug:
@@ -334,8 +457,8 @@ def repl(chat=None, temperature=0.8):
     if chat is None:
         chat = Chat(
             system=(
-                "You are a helpful assistant. "
-                "You always speak like a pirate."
+                "You are a helpful assistant and coding agent. "
+                "Preserve existing tests when editing files."
             )
         )
 
@@ -357,6 +480,22 @@ def repl(chat=None, temperature=0.8):
         print()
 
 
+def check_repository():
+    """Return whether the current directory is a Git working-tree root."""
+    try:
+        repo = git.Repo(".", search_parent_directories=True)
+        if repo.bare or repo.working_tree_dir is None:
+            print("Error: Not a Git working tree.")
+            return False
+        if Path.cwd().resolve() != Path(repo.working_tree_dir).resolve():
+            print("Error: Run chat from the Git repository root.")
+            return False
+        return True
+    except (git.InvalidGitRepositoryError, git.NoSuchPathError):
+        print("Error: Not a Git repository.")
+        return False
+
+
 def main():
     """Run the chatbot with command-line arguments.
 
@@ -366,19 +505,22 @@ def main():
     >>> from io import StringIO
     >>> from contextlib import redirect_stdout
     >>> output = StringIO()
-    >>> with patch("sys.argv", ["chat", "Hello"]), patch.object(Chat, "send_message", return_value="Ahoy!"), redirect_stdout(output):
+    >>> with patch("chat.check_repository", return_value=True), patch("sys.argv", ["chat", "Hello"]), patch.object(Chat, "send_message", return_value="Ahoy!"), redirect_stdout(output):
     ...     main()
     >>> output.getvalue().strip()
     'Ahoy!'
 
     Test interactive debug mode without an API request.
 
-    >>> with patch("sys.argv", ["chat", "--debug"]), patch("chat.repl") as fake_repl:
+    >>> with patch("chat.check_repository", return_value=True), patch("sys.argv", ["chat", "--debug"]), patch("chat.repl") as fake_repl:
     ...     main()
     ...     fake_repl.assert_called_once()
     ...     fake_repl.call_args.args[0].debug
     True
     """
+    if not check_repository():
+        return
+
     parser = argparse.ArgumentParser()
     parser.add_argument("message", nargs="?")
     parser.add_argument("--debug", action="store_true")
@@ -391,6 +533,63 @@ def main():
         print(chat.send_message(args.message))
     else:
         repl(chat)
+
+
+def _test_edit_roundtrip():
+    """Test an actual edit with a fake model in a disposable Git repository.
+
+    >>> _test_edit_roundtrip()
+    """
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    original_directory = Path.cwd()
+    with TemporaryDirectory() as directory:
+        try:
+            os.chdir(directory)
+            repo = git.Repo.init(".")
+            with repo.config_writer() as config:
+                config.set_value("user", "name", "DocChat Test")
+                config.set_value("user", "email", "test@example.invalid")
+            Path("README.md").write_text("Test repository", encoding="utf-8")
+            repo.index.add(["README.md"])
+            repo.index.commit("Initial commit")
+            initial = repo.head.commit.hexsha
+
+            arguments = json.dumps({
+                "path": "example.txt",
+                "contents": "Hello from the agent",
+                "commit_message": "Create example file",
+            })
+            request = SimpleNamespace(
+                content=None,
+                tool_calls=[SimpleNamespace(
+                    id="call_write_1",
+                    function=SimpleNamespace(name="write_file", arguments=arguments),
+                )],
+            )
+            final = SimpleNamespace(content="Done", tool_calls=None)
+            client = MagicMock()
+            client.chat.completions.create.side_effect = [
+                SimpleNamespace(choices=[SimpleNamespace(message=request)]),
+                SimpleNamespace(choices=[SimpleNamespace(message=final)]),
+            ]
+            with patch("chat.get_client", return_value=client):
+                bot = Chat()
+                assert bot.send_message("Create example.txt") == "Done"
+            assert Path("example.txt").read_text(encoding="utf-8") == "Hello from the agent"
+            assert repo.head.commit.message.strip() == "[docchat] Create example file"
+            assert repo.head.commit.parents[0].hexsha == initial
+            assert bot.messages[-3]["role"] == "assistant"
+            assert bot.messages[-2]["role"] == "tool"
+            assert bot.messages[-2]["tool_call_id"] == "call_write_1"
+            assert bot.messages[-3]["tool_calls"][0]["id"] == "call_write_1"
+            assert client.chat.completions.create.call_count == 2
+            second_request = client.chat.completions.create.call_args_list[1].kwargs
+            assert second_request["messages"][-2]["tool_call_id"] == "call_write_1"
+        finally:
+            os.chdir(original_directory)
 
 
 if __name__ == "__main__":

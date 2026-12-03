@@ -80,3 +80,43 @@ It combines the results and writes them to CSV or JSON files.
 ```
 
 What I learned: The eBay scraper separates page loading, listing extraction, and exporting product data such as prices, shipping costs, and conditions to CSV or JSON files.
+
+
+## AI Coding Agent
+
+DocChat can now write files, edit multiple files at once, delete files using glob patterns, run verbose doctests, and automatically record changes in Git.
+
+### Example Agent Repair
+
+I tested the coding agent in a separate Git repository called `repair-project`. The file `totals.py` contained an incorrect tax calculation that caused its doctest to fail.
+
+I asked the agent to correct the calculation while preserving the original doctest and expected answer.
+
+**Agent edit:**
+
+```diff
+-    return round(sum(prices) + tax_rate, 2)
++    return round(sum(prices) * (1 + tax_rate), 2)
+```
+
+The original function incorrectly added the tax rate directly to the total price. The agent fixed the function by multiplying the total price by one plus the tax rate.
+
+**Doctest results:**
+
+```text
+Trying:
+    total_with_tax([10, 20], 0.1)
+Expecting:
+    33.0
+ok
+1 passed and 0 failed.
+Test passed.
+```
+
+**Git commit:**
+
+```text
+d0c8756 [docchat] Fix total_with_tax to correctly apply tax
+```
+
+I verified the changes using `git show` and reran the doctests. The agent successfully corrected the calculation, preserved the original test, and automatically committed the change to Git.
